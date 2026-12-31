@@ -1,0 +1,178 @@
+# Builds the game. Its code is in a private repository, which this one reads with a key that can do nothing else.
+# A push to a branch build-NAME starts it, see tools/build.sh there. The message of that commit says which code to take.
+# Only build-main is published. Everything here can be read by anyone, so never print code or keep it as an artifact.
+name: Build
+on:
+  push:
+    branches: ['build-*']
+permissions:
+  contents: read
+env:
+  CODE: KaylanCrockett/claude-android-game-test
+concurrency:
+  group: build-${{ github.ref }}
+jobs:
+  which:
+    runs-on: ubuntu-24.04
+    outputs: { code: "${{ steps.read.outputs.code }}" }
+    steps:
+      - id: read
+        env: { SAYS: "${{ github.event.head_commit.message }}" }
+        run: |
+          code=$(grep -oP '^Code: \K[0-9a-f]{40}$' <<<"$SAYS") || { echo "The commit doesn't say which code to take"; exit 1; }
+          echo "code=$code" >> $GITHUB_OUTPUT
+  # Would take longer than everything else, so eight computers share it, beside the rest. Some of them take twice as long as others,
+  # so there are more than it would need. Nothing is published without it.
+  bots:
+    needs: which
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy: { matrix: { part: [1, 2, 3, 4, 5, 6, 7, 8] } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
+      - run: tools/get_godot.sh godot
+      - run: godot --headless --path . --import || true
+      - run: godot --headless --path . -s tests/bots.gd -- 150 part ${{ matrix.part }} 8 build/bots
+      - uses: actions/upload-artifact@v4
+        with: { name: "bots-${{ matrix.part }}", path: build/bots }
+  # Every version goes to everyone at once, so thousands of random touches go first.
+  touches:
+    needs: which
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
+      - run: tools/get_godot.sh godot
+      - run: godot --headless --path . --import || true
+      - run: godot --headless --path . --fixed-fps 60 -s tests/touches.gd -- 60
+  judge:
+    needs: [which, bots]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { pattern: bots-*, path: build/bots, merge-multiple: true }
+      - run: tools/get_godot.sh godot
+      - run: godot --headless --path . --import || true
+      - run: godot --headless --path . -s tests/bots.gd -- 150 judge build/bots
+  build:
+    needs: which
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/cache@v4
+        with:
+          path: ~/godot-dl
+          key: godot-${{ hashFiles('tools/get_godot.sh') }}
+      - name: Get Godot
+        run: |
+          tools/get_godot.sh
+          sudo apt-get update -qq; sudo apt-get install -y -qq xvfb libgl1-mesa-dri libglx-mesa0 libegl1 libxcursor1 libxinerama1 libxi6 libxrandr2 >/dev/null
+      - name: Rules, saves and update decisions
+        run: |
+          godot --headless --path . --import || true
+          godot --headless --path . -s tests/run_tests.gd
+      - name: Play through the real screen
+        run: xvfb-run -a -s "-screen 0 1200x1400x24" godot --path . --rendering-driver opengl3 --audio-driver Dummy --fixed-fps 60 --resolution 540x1170 -s tests/screens.gd -- build/shots
+      - name: Update and fall back
+        run: tests/update_test.sh
+      - name: Signing key
+        env:
+          KEY: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          # Always the same key, or nobody could install a newer APK over an older one.
+          [ -n "$KEY" ] && [ -n "$PASS" ] || { echo "The signing key is missing"; exit 1; }
+          echo "::add-mask::$PASS"
+          echo "$KEY" | base64 -d > /tmp/key.jks
+          keytool -list -keystore /tmp/key.jks -storepass "$PASS" -alias gloam | grep -v "^Picked"
+          { echo "GODOT_ANDROID_KEYSTORE_RELEASE_PATH=/tmp/key.jks"; echo "GODOT_ANDROID_KEYSTORE_RELEASE_USER=gloam"; echo "GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD=$PASS"; } >> $GITHUB_ENV
+      - name: Export
+        run: |
+          mkdir -p build ~/.config/godot
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/java_sdk_path = "%s"\nexport/android/android_sdk_path = "%s"\n' "$JAVA_HOME" "$ANDROID_HOME" > ~/.config/godot/editor_settings-4.4.tres
+          V=$(cat game/version.txt)
+          sed -i "s|^version/code=.*|version/code=$V|; s|^version/name=.*|version/name=\"$V\"|" export_presets.cfg
+          godot --headless --path . --export-release Android build/GloamGarden.apk
+          godot --headless --path . --export-release Emulator build/emulator.apk
+          godot --headless --path . --export-pack Android build/game.pck
+          test -s build/GloamGarden.apk && test -s build/emulator.apk && test -s build/game.pck
+          shell=$(grep -oP '^const SHELL := \K\d+' boot/boot.gd)
+          echo "{\"version\":$V,\"shell\":$shell,\"sha256\":\"$(sha256sum build/game.pck | cut -d' ' -f1)\",\"url\":\"https://github.com/$GITHUB_REPOSITORY/releases/download/v$V/game.pck\"}" > build/manifest.json
+          cat build/manifest.json; ls -la build
+          # An old copy, so the emulator can prove that a phone really updates itself.
+          echo 0 > game/version.txt
+          godot --headless --path . --export-release Emulator build/emulator-old.apk
+          git checkout game/version.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: build, path: build }
+  emulator:
+    needs: [which, build]
+    permissions: { contents: write }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: build, path: build }
+      - run: pip install --break-system-packages -q pillow
+      - name: Allow fast emulation
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          emulator-options: -no-window -gpu swangle_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash tests/emulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: emulator, path: build/emulator }
+      - name: Share pictures and log where Claude can read them
+        if: always() && github.ref == 'refs/heads/build-main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls build/emulator build/shots
+          tar czf last-test.tar.gz -C build emulator shots
+          gh release view test-results >/dev/null 2>&1 || gh release create test-results --prerelease --title "Test pictures" --notes "Screenshots and log from the newest build. Not a download."
+          # GitHub sometimes answers with an error of its own, and then nothing would be published.
+          for wait in 20 60 0; do gh release upload test-results last-test.tar.gz --clobber && exit 0; sleep $wait; done
+          exit 1
+  publish:
+    if: github.ref == 'refs/heads/build-main'
+    needs: [which, build, judge, touches, emulator]
+    permissions: { contents: write }
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
+      - uses: actions/download-artifact@v4
+        with: { name: build, path: build }
+      - name: Publish this version to everyone
+        run: |
+          V=$(cat game/version.txt)
+          gh release view channels >/dev/null 2>&1 || gh release create channels --prerelease --title "Update channels" --notes "The app reads these files to find updates. Not a download."
+          if gh release view v$V >/dev/null 2>&1; then echo "v$V is already published"; else
+            gh release create v$V --latest --target $GITHUB_SHA --title "Version $V" --notes-file release/notes.md build/GloamGarden.apk build/game.pck build/manifest.json
+          fi
+          mkdir now; gh release download v$V -p manifest.json -D now
+          cp now/manifest.json stable.json
+          gh release upload channels stable.json --clobber
