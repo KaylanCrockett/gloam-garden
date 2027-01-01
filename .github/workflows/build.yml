@@ -107,13 +107,21 @@ jobs:
           shell=$(grep -oP '^const SHELL := \K\d+' boot/boot.gd)
           echo "{\"version\":$V,\"shell\":$shell,\"sha256\":\"$(sha256sum build/game.pck | cut -d' ' -f1)\",\"url\":\"https://github.com/$GITHUB_REPOSITORY/releases/download/v$V/game.pck\"}" > build/manifest.json
           cat build/manifest.json; ls -la build
-          # An old copy, so the emulator can prove that a phone really updates itself.
+          # For a PC, all in one file.
+          pip install --break-system-packages -q pillow
+          mkdir -p windows; godot --headless --path . --export-release Windows windows/GloamGarden.exe
+          python3 tools/exe_look.py windows/GloamGarden.exe icon.png $V
+          # Old copies, to prove that a phone and a PC really update themselves.
           echo 0 > game/version.txt
           godot --headless --path . --export-release Emulator build/emulator-old.apk
+          godot --headless --path . --export-release Windows windows/GloamGarden-old.exe
           git checkout game/version.txt
+          ls -la windows; test -s windows/GloamGarden-old.exe
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: build, path: build }
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: windows }
   emulator:
     needs: [which, build]
     permissions: { contents: write }
@@ -153,9 +161,33 @@ jobs:
           # GitHub sometimes answers with an error of its own, and then nothing would be published.
           for wait in 20 60 0; do gh release upload test-results last-test.tar.gz --clobber && exit 0; sleep $wait; done
           exit 1
+  # A PC gets the same packs as phones, so nothing is published either before the game was played on Windows.
+  windows:
+    needs: [which, build]
+    permissions: { contents: write }
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false, sparse-checkout: tests }
+      - uses: actions/download-artifact@v4
+        with: { name: windows, path: windows }
+      - run: pip install -q pillow
+      - run: python tests/windows.py windows/GloamGarden.exe windows/GloamGarden-old.exe seen
+      - name: Share pictures and log where Claude can read them
+        if: always() && hashFiles('seen/*.png') != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir windows-test; cp seen/*.png seen/*.txt windows-test/
+          tar czf windows-test.tar.gz windows-test
+          for wait in 20 60 0; do gh release upload test-results windows-test.tar.gz --clobber && exit 0; sleep $wait; done
+          exit 1
   publish:
     if: github.ref == 'refs/heads/build-main'
-    needs: [which, build, judge, touches, emulator]
+    needs: [which, build, judge, touches, emulator, windows]
     permissions: { contents: write }
     runs-on: ubuntu-24.04
     env:
@@ -166,12 +198,14 @@ jobs:
         with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
       - uses: actions/download-artifact@v4
         with: { name: build, path: build }
+      - uses: actions/download-artifact@v4
+        with: { name: windows, path: windows }
       - name: Publish this version to everyone
         run: |
           V=$(cat game/version.txt)
           gh release view channels >/dev/null 2>&1 || gh release create channels --prerelease --title "Update channels" --notes "The app reads these files to find updates. Not a download."
           if gh release view v$V >/dev/null 2>&1; then echo "v$V is already published"; else
-            gh release create v$V --latest --target $GITHUB_SHA --title "Version $V" --notes-file release/notes.md build/GloamGarden.apk build/game.pck build/manifest.json
+            gh release create v$V --latest --target $GITHUB_SHA --title "Version $V" --notes-file release/notes.md build/GloamGarden.apk windows/GloamGarden.exe build/game.pck build/manifest.json
           fi
           mkdir now; gh release download v$V -p manifest.json -D now
           cp now/manifest.json stable.json
