@@ -64,6 +64,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: windows, path: windows }
       - run: pip install -q pillow
+      - name: Does the virus scanner of Windows mind it
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $d = "C:\Program Files\Windows Defender\MpCmdRun.exe"
+          & $d -SignatureUpdate; Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusSignatureLastUpdated
+          & $d -Scan -ScanType 3 -File "$pwd\windows\GloamGarden.exe" -DisableRemediation; echo "answer $LASTEXITCODE, and 0 is good"; exit 0
       - run: python tests/windows.py windows/GloamGarden.exe windows/GloamGarden-old.exe seen
       - name: Share pictures and log where Claude can read them
         if: always() && hashFiles('seen/*.png') != ''
