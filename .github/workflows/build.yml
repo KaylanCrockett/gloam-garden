@@ -21,19 +21,19 @@ jobs:
         run: |
           code=$(grep -oP '^Code: \K[0-9a-f]{40}$' <<<"$SAYS") || { echo "The commit doesn't say which code to take"; exit 1; }
           echo "code=$code" >> $GITHUB_OUTPUT
-  # Would take longer than everything else, so eight computers share it, beside the rest. Some of them take twice as long as others,
-  # so there are more than it would need. Nothing is published without it.
+  # Would take longer than everything else, so sixteen computers share it, beside the rest. Some of them take twice as long as others.
+  # GitHub gives us twenty at once, and two more are busy meanwhile. Nothing is published without it.
   bots:
     needs: which
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy: { matrix: { part: [1, 2, 3, 4, 5, 6, 7, 8] } }
+    strategy: { matrix: { part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] } }
     steps:
       - uses: actions/checkout@v4
         with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
       - run: tools/get_godot.sh godot
       - run: godot --headless --path . --import || true
-      - run: godot --headless --path . -s tests/bots.gd -- 150 part ${{ matrix.part }} 8 build/bots
+      - run: godot --headless --path . -s tests/bots.gd -- 150 part ${{ matrix.part }} 16 build/bots
       - uses: actions/upload-artifact@v4
         with: { name: "bots-${{ matrix.part }}", path: build/bots }
   # Every version goes to everyone at once, so thousands of random touches go first.
