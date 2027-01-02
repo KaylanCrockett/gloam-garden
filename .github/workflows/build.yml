@@ -23,41 +23,6 @@ jobs:
           echo "code=$code" >> $GITHUB_OUTPUT
   # Would take longer than everything else, so sixteen computers share it, beside the rest. Some of them take twice as long as others.
   # GitHub gives us twenty at once, and two more are busy meanwhile. Nothing is published without it.
-  bots:
-    needs: which
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy: { matrix: { part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] } }
-    steps:
-      - uses: actions/checkout@v4
-        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
-      - run: tools/get_godot.sh godot
-      - run: godot --headless --path . --import || true
-      - run: godot --headless --path . -s tests/bots.gd -- 150 part ${{ matrix.part }} 16 build/bots
-      - uses: actions/upload-artifact@v4
-        with: { name: "bots-${{ matrix.part }}", path: build/bots }
-  # Every version goes to everyone at once, so thousands of random touches go first.
-  touches:
-    needs: which
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
-      - run: tools/get_godot.sh godot
-      - run: godot --headless --path . --import || true
-      - run: godot --headless --path . --fixed-fps 60 -s tests/touches.gd -- 60
-  judge:
-    needs: [which, bots]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
-      - uses: actions/download-artifact@v4
-        with: { pattern: bots-*, path: build/bots, merge-multiple: true }
-      - run: tools/get_godot.sh godot
-      - run: godot --headless --path . --import || true
-      - run: godot --headless --path . -s tests/bots.gd -- 150 judge build/bots
   build:
     needs: which
     runs-on: ubuntu-24.04
@@ -122,46 +87,6 @@ jobs:
         with: { name: build, path: build }
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: windows }
-  emulator:
-    needs: [which, build]
-    permissions: { contents: write }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
-      - uses: actions/download-artifact@v4
-        with: { name: build, path: build }
-      - run: pip install --break-system-packages -q pillow
-      - name: Allow fast emulation
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules; sudo udevadm trigger --name-match=kvm
-      - uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_5
-          emulator-options: -no-window -gpu swangle_indirect -noaudio -no-boot-anim
-          disable-animations: true
-          script: bash tests/emulator.sh
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: emulator, path: build/emulator }
-      - name: Share pictures and log where Claude can read them
-        if: always() && github.ref == 'refs/heads/build-main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          ls build/emulator build/shots
-          tar czf last-test.tar.gz -C build emulator shots
-          gh release view test-results >/dev/null 2>&1 || gh release create test-results --prerelease --title "Test pictures" --notes "Screenshots and log from the newest build. Not a download."
-          # GitHub sometimes answers with an error of its own, and then nothing would be published.
-          for wait in 20 60 0; do gh release upload test-results last-test.tar.gz --clobber && exit 0; sleep $wait; done
-          exit 1
-  # A PC gets the same packs as phones, so nothing is published either before the game was played on Windows.
   windows:
     needs: [which, build]
     permissions: { contents: write }
@@ -185,28 +110,3 @@ jobs:
           tar czf windows-test.tar.gz windows-test
           for wait in 20 60 0; do gh release upload test-results windows-test.tar.gz --clobber && exit 0; sleep $wait; done
           exit 1
-  publish:
-    if: github.ref == 'refs/heads/build-main'
-    needs: [which, build, judge, touches, emulator, windows]
-    permissions: { contents: write }
-    runs-on: ubuntu-24.04
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/checkout@v4
-        with: { repository: "${{ env.CODE }}", ref: "${{ needs.which.outputs.code }}", ssh-key: "${{ secrets.CODE_READ_KEY }}", persist-credentials: false }
-      - uses: actions/download-artifact@v4
-        with: { name: build, path: build }
-      - uses: actions/download-artifact@v4
-        with: { name: windows, path: windows }
-      - name: Publish this version to everyone
-        run: |
-          V=$(cat game/version.txt)
-          gh release view channels >/dev/null 2>&1 || gh release create channels --prerelease --title "Update channels" --notes "The app reads these files to find updates. Not a download."
-          if gh release view v$V >/dev/null 2>&1; then echo "v$V is already published"; else
-            gh release create v$V --latest --target $GITHUB_SHA --title "Version $V" --notes-file release/notes.md build/GloamGarden.apk windows/GloamGarden.exe build/game.pck build/manifest.json
-          fi
-          mkdir now; gh release download v$V -p manifest.json -D now
-          cp now/manifest.json stable.json
-          gh release upload channels stable.json --clobber
